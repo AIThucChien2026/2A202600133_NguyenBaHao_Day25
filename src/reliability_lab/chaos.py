@@ -4,6 +4,7 @@ import copy
 import json
 import random
 from pathlib import Path
+from typing import Any
 
 from reliability_lab.cache import ResponseCache, SharedRedisCache
 from reliability_lab.circuit_breaker import CircuitBreaker
@@ -60,7 +61,7 @@ def calculate_recovery_time_ms(gateway: ReliabilityGateway) -> float | None:
         open_ts: float | None = None
         for entry in breaker.transition_log:
             if entry["to"] == "open" and open_ts is None:
-                open_ts = entry["ts"]
+                open_ts = float(entry["ts"])
             elif entry["to"] == "closed" and open_ts is not None:
                 recovery_times.append((float(entry["ts"]) - open_ts) * 1000)
                 open_ts = None
@@ -71,27 +72,49 @@ def calculate_recovery_time_ms(gateway: ReliabilityGateway) -> float | None:
 
 def run_scenario(config: LabConfig, queries: list[str], scenario: ScenarioConfig) -> RunMetrics:
     """Run a single named chaos scenario."""
+    from concurrent.futures import ThreadPoolExecutor
+
     gateway = build_gateway(config, scenario.provider_overrides or None)
     metrics = RunMetrics()
     request_count = config.load_test.requests
-    for _ in range(request_count):
+    concurrency = config.load_test.concurrency
+
+    def send_request(_: int) -> dict[str, Any]:
         prompt = random.choice(queries)
         result = gateway.complete(prompt)
+        return {
+            "cost": result.estimated_cost,
+            "cache_hit": result.cache_hit,
+            "route": result.route,
+            "latency": result.latency_ms,
+        }
+
+    results = []
+    if concurrency > 1:
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            results = list(executor.map(send_request, range(request_count)))
+    else:
+        results = [send_request(i) for i in range(request_count)]
+
+    for r in results:
         metrics.total_requests += 1
-        metrics.estimated_cost += result.estimated_cost
-        if result.cache_hit:
+        metrics.estimated_cost += r["cost"]
+        if r["cache_hit"]:
             metrics.cache_hits += 1
             metrics.estimated_cost_saved += 0.001
-        if result.route == "fallback":
+        
+        route = str(r["route"])
+        if route.startswith("fallback"):
             metrics.fallback_successes += 1
             metrics.successful_requests += 1
-        elif result.route == "static_fallback":
+        elif route == "static_fallback":
             metrics.static_fallbacks += 1
             metrics.failed_requests += 1
         else:
             metrics.successful_requests += 1
-        if result.latency_ms:
-            metrics.latencies_ms.append(result.latency_ms)
+            
+        if r["latency"]:
+            metrics.latencies_ms.append(r["latency"])
 
     metrics.circuit_open_count = sum(
         1 for breaker in gateway.breakers.values() for t in breaker.transition_log if t["to"] == "open"
@@ -101,11 +124,7 @@ def run_scenario(config: LabConfig, queries: list[str], scenario: ScenarioConfig
 
 
 def run_simulation(config: LabConfig, queries: list[str]) -> RunMetrics:
-    """Run all named scenarios from config, or a default run if none defined.
-
-    TODO(student): Add a cache vs no-cache comparison scenario.
-    Extend with your own custom scenarios (e.g., cost cap near limit).
-    """
+    """Run all named scenarios from config."""
     if not config.scenarios:
         default_scenario = ScenarioConfig(name="default", description="baseline run")
         metrics = run_scenario(config, queries, default_scenario)
@@ -114,11 +133,29 @@ def run_simulation(config: LabConfig, queries: list[str]) -> RunMetrics:
 
     combined = RunMetrics()
     for scenario in config.scenarios:
-        result = run_scenario(config, queries, scenario)
+        config_to_use = copy.deepcopy(config)
+        
+        # Disable cache for circuit breaker scenarios to ensure we test providers
+        if scenario.name in ["primary_timeout_100", "primary_flaky_50"]:
+            config_to_use.cache.enabled = False
+        # Override cache threshold for the specific scenario to test false hits
+        elif scenario.name == "cache_stale_candidate":
+            config_to_use.cache.similarity_threshold = 0.3
 
-        # TODO(student): Define pass/fail criteria per scenario.
-        # Example: primary_timeout_100 passes if fallback_success_rate > 0.9
-        passed = result.successful_requests > 0
+        result = run_scenario(config_to_use, queries, scenario)
+
+        passed = False
+        if scenario.name == "primary_timeout_100":
+            passed = result.circuit_open_count > 0 and (result.fallback_successes / result.total_requests) >= 0.8
+        elif scenario.name == "primary_flaky_50":
+            passed = result.circuit_open_count > 0 and result.successful_requests > 0
+        elif scenario.name == "cache_stale_candidate":
+            # If threshold is low (0.3), the current naive token-overlap similarity might return false hits.
+            # We want to catch false hits. If cache_hits is too high, it failed to guard against false hits.
+            passed = result.cache_hits == 0
+        else:
+            passed = result.successful_requests > 0
+
         combined.scenarios[scenario.name] = "pass" if passed else "fail"
 
         combined.total_requests += result.total_requests
